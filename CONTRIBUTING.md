@@ -14,6 +14,8 @@ Keep PRs small and focused on one change. If a change adds a new backend, a new 
    - `bash tests/check_cli.sh`
 4. Add a test that fails before your fix and passes after it.
 
+`.github/workflows/linux.yml` runs `blood pkg fetch`, `blood check`, both release builds, the no-driver `selfcheck`, `tests/check_seal.sh`, and the unit tests that need no GPU and no model file on every PR; green CI is a floor, not a replacement for the steps above.
+
 ## GPU and CUDA PRs
 
 Right now I test Apple Metal locally on a Mac, and cloud NVIDIA GPUs (L4, A100, H100) are paid out of pocket while I apply for open-source GPU compute grants. Because of that, I cannot run every PR on rented GPUs right away.

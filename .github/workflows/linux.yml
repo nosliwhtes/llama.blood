@@ -1,0 +1,114 @@
+name: Linux build without a GPU
+
+# Every PR gets a build, a check, and the model-free unit tests on x86-64 Linux, on GitHub's free
+# standard runners: no GPU, no paid runner, no secret. The bar is the no-GPU path that
+# bench/modal_cuda.py::cpu already defines, minus everything a runner cannot do.
+#
+# What this job does NOT cover, on purpose:
+#   - The CUDA kernels. Nothing compiles src/kernels/cuda/*.cu here, so src/kernels/cuda/kernels_fatbin.h
+#     stays absent and the kernel-less branch is what gets checked: the CLI must still carry the
+#     "built without CUDA kernels" notice, and `selfcheck` must still fail cleanly without a driver.
+#     Compiling them means a multi-GB toolkit download and nvcc on every run; it is the one gap here,
+#     and it is on the hardware-note list in CONTRIBUTING.md, not something a free runner can close cheaply.
+#   - Metal (macOS only) and Windows.
+#   - Every test that opens models/*.gguf or a GPU. No model file is downloaded (bench/modal_cuda.py::fetch
+#     does that, on a volume). Excluded whole files: model_tests, graph_tests, scheduler_tests,
+#     metal_tests, kvblock_tests. Excluded single tests: the 4 kvstore tests that build a graph, every
+#     test that reads a model header or tokenizer, and every server test that opens an Engine or a Host.
+#     tests/ci_unit_tests.sh holds the exact list of the 81 tests that are left.
+#   - tests/check_cli.sh (it needs a model), tests/verify*.sh, tests/ink_*.py, tests/kernel_cases*.py (GPU).
+
+on:
+  pull_request:
+  push:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # The toolchain is pinned twice on purpose: BLOOD must keep matching workspace.blood, and
+      # BLOOD_SHA256 is the sha256 of blood-$BLOOD-linux-x86_64.tar.gz from the release page. A PR that
+      # bumps the pin in workspace.blood fails here until both lines are updated together.
+      - name: Fetch the Blood toolchain
+        env:
+          BLOOD: "0.0.25"
+          BLOOD_SHA256: "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
+        run: |
+          set -uo pipefail
+          want=$(sed -n 's/^[[:space:]]*toolchain:[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' workspace.blood)
+          [ -n "$want" ] || { echo "no toolchain pin in workspace.blood"; exit 1; }
+          [ "$want" = "$BLOOD" ] || { echo "workspace.blood pins $want, this workflow and its checksum say $BLOOD"; exit 1; }
+          curl -fsSL --retry 5 --retry-connrefused --speed-limit 10240 --speed-time 30 -o /tmp/blood.tgz \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz"
+          echo "$BLOOD_SHA256  /tmp/blood.tgz" | sha256sum -c -
+          mkdir -p "$HOME/blood"
+          tar -xzf /tmp/blood.tgz -C "$HOME/blood"
+          rm /tmp/blood.tgz
+          echo "$HOME/blood" >> "$GITHUB_PATH"
+          "$HOME/blood/blood" --version
+
+      - name: Check the compilers
+        run: |
+          set -uo pipefail
+          command -v clang >/dev/null || { sudo apt-get update && sudo apt-get install -y --no-install-recommends clang; }
+          clang --version | head -1
+          nm --version | head -1
+          objdump --version | head -1
+
+      - name: blood pkg fetch
+        run: blood pkg fetch
+
+      - name: blood check
+        run: blood check
+
+      - name: Build the CLI
+        run: blood build bcpp.main --release -o blood_cpp
+
+      # A stale kernel header would make the next step look like a driver problem.
+      - name: The build has no CUDA kernels
+        run: |
+          set -uo pipefail
+          [ ! -e src/kernels/cuda/kernels_fatbin.h ] || { echo "kernels_fatbin.h is there, this job does not build kernels"; exit 1; }
+          hits=$(grep -c 'built without CUDA kernels' blood_cpp || true)
+          [ "${hits:-0}" = 1 ] || { echo "want the kernel-less notice once in blood_cpp, found ${hits:-0}"; exit 1; }
+
+      # This machine has a driver, GitHub's does not; bubblewrap hides libcuda.so.1 so the run matches a
+      # runner either way. Exit 1 and the driver message together, not the kernel message, is the contract.
+      - name: selfcheck fails without a driver
+        run: |
+          set -uo pipefail
+          lib=/usr/lib/x86_64-linux-gnu/libcuda.so.1
+          if [ -e "$lib" ] && command -v bwrap >/dev/null; then
+            echo "hiding $lib with bubblewrap"
+            if out=$(bwrap --dev-bind / / --ro-bind /dev/null "$lib" ./blood_cpp selfcheck 2>&1); then rc=0; else rc=$?; fi
+          else
+            if out=$(./blood_cpp selfcheck 2>&1); then rc=0; else rc=$?; fi
+          fi
+          printf '%s\n' "$out"
+          [ "$rc" = 1 ] || { echo "selfcheck wanted exit 1, got $rc"; exit 1; }
+          case "$out" in
+            *"no NVIDIA driver found"*) ;;
+            *) echo "selfcheck did not report a missing driver"; exit 1 ;;
+          esac
+
+      - name: Build the server
+        run: blood build llama_blood_server.main --release -o llama-blood-server
+
+      - name: The CLI stays sealed off the network
+        run: bash tests/check_seal.sh llama-blood-server
+
+      - name: Unit tests that need neither a model nor a GPU
+        run: bash tests/ci_unit_tests.sh
